@@ -135,23 +135,58 @@ PageProof checkSurfacePages(const DpuSurface &s, const uint64_t *ptes, Lookup lo
 struct ScanoutWaitCoordinator {
     static constexpr unsigned kMaxSlots = 4u;
     uint64_t liveKeys[kMaxSlots]{};
+    uint64_t stagedKeys[kMaxSlots]{};
     uint32_t waiters = 0u;
     uint32_t wakeups = 0u;
 
     void setLiveSlot(unsigned slot, uint64_t key) {
         if (slot < kMaxSlots) __atomic_store_n(&liveKeys[slot], key, __ATOMIC_RELEASE);
     }
+    void setStagedSlot(unsigned slot, uint64_t key) {
+        if (slot < kMaxSlots) __atomic_store_n(&stagedKeys[slot], key, __ATOMIC_RELEASE);
+    }
+    // Promote staged scanout keys to live slots once hardware latch is confirmed.
+    // Returns true if any previously live slot was retired or replaced.
+    bool promoteStagedToLive() {
+        bool retired = false;
+        for (unsigned i = 0; i < kMaxSlots; ++i) {
+            const uint64_t prev = __atomic_load_n(&liveKeys[i], __ATOMIC_RELAXED);
+            const uint64_t next = __atomic_load_n(&stagedKeys[i], __ATOMIC_ACQUIRE);
+            if (prev && prev != next) retired = true;
+            __atomic_store_n(&liveKeys[i], next, __ATOMIC_RELEASE);
+            __atomic_store_n(&stagedKeys[i], 0u, __ATOMIC_RELEASE);
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return retired;
+    }
+    // Clear both live and staged scanout slots (used on blank / stop).
+    bool clearAllSlots() {
+        bool hadAny = false;
+        for (unsigned i = 0; i < kMaxSlots; ++i) {
+            if (__atomic_load_n(&liveKeys[i], __ATOMIC_RELAXED) ||
+                __atomic_load_n(&stagedKeys[i], __ATOMIC_RELAXED))
+                hadAny = true;
+            __atomic_store_n(&liveKeys[i], 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&stagedKeys[i], 0u, __ATOMIC_RELEASE);
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return hadAny;
+    }
     bool scanoutBusy(uint64_t key) const {
         if (!key) return false;
-        for (unsigned i = 0; i < kMaxSlots; ++i)
+        for (unsigned i = 0; i < kMaxSlots; ++i) {
             if (__atomic_load_n(&liveKeys[i], __ATOMIC_ACQUIRE) == key) return true;
+            if (__atomic_load_n(&stagedKeys[i], __ATOMIC_ACQUIRE) == key) return true;
+        }
         return false;
     }
     void enterWait() { __atomic_fetch_add(&waiters, 1u, __ATOMIC_SEQ_CST); }
     void leaveWait() { __atomic_fetch_sub(&waiters, 1u, __ATOMIC_SEQ_CST); }
     // Returns true if a wake broadcast should be issued on the platform wake lock.
-    bool scanoutReleased() {
-        if (!__atomic_load_n(&waiters, __ATOMIC_SEQ_CST)) return false;
+    // Pass externalWaiters=true when an external producer (e.g. Adreno740) tracks
+    // its own waiter count outside this coordinator.
+    bool scanoutReleased(bool externalWaiters = false) {
+        if (!externalWaiters && !__atomic_load_n(&waiters, __ATOMIC_SEQ_CST)) return false;
         __atomic_fetch_add(&wakeups, 1u, __ATOMIC_RELAXED);
         return true;
     }

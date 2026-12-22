@@ -254,14 +254,23 @@ static void test_sync_and_vfp_dcs() {
     CHECK(!drain.ready(1, 25, 19));
     CHECK(drain.ready(1, 25, 20));
 
-    // Live-scanout write-wait coordinator
+    // Live-scanout write-wait coordinator (staged + live dual tracking & external wakeup)
     ScanoutWaitCoordinator sw{};
     sw.setLiveSlot(0, 0xdeadbeefull);
     CHECK(sw.scanoutBusy(0xdeadbeefull) && !sw.scanoutBusy(0x1234ull));
     CHECK(!sw.scanoutReleased());
+    CHECK(sw.scanoutReleased(true) && sw.wakeups == 1u);
     sw.enterWait();
-    CHECK(sw.scanoutReleased() && sw.wakeups == 1u);
+    CHECK(sw.scanoutReleased() && sw.wakeups == 2u);
     sw.leaveWait();
+    // Pre-latch: staging a new key keeps both old live key and new staged key busy.
+    sw.setStagedSlot(0, 0xcafebabeull);
+    CHECK(sw.scanoutBusy(0xdeadbeefull) && sw.scanoutBusy(0xcafebabeull));
+    // Post-latch: promoting staged->live retires old key and keeps new key busy.
+    CHECK(sw.promoteStagedToLive());
+    CHECK(!sw.scanoutBusy(0xdeadbeefull) && sw.scanoutBusy(0xcafebabeull));
+    CHECK(sw.clearAllSlots());
+    CHECK(!sw.scanoutBusy(0xcafebabeull));
 
     // Deferred lock-contention fence re-query
     DeferredFenceQuery fq{};
